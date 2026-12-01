@@ -1,0 +1,178 @@
+<!-- This child uses corrected RPKM values from the parent analysis. -->
+
+```{r plot-barplots, fig.width=15, fig.height=18, echo=FALSE, message=FALSE, warning=FALSE, results=FALSE}
+required_objects <- c(
+  "rpkm_gs", "top100", "metadata", "main_varname", "out_heatmap_pdf"
+)
+sink(stderr()); print("dput ls"); print(dput(ls())); print("dput required_objects"); print(dput(required_objects)); sink()
+missing_objects <- setdiff(required_objects, ls())
+sink(stderr()); print("missing_objects"); print(missing_objects); sink()
+
+if (length(missing_objects)) {
+  stop(
+    "expr_barplots.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (!all(c("symbol", "pval") %in% names(top100))) {
+  stop("top100 must contain symbol and pval columns.", call. = FALSE)
+}
+if (!"symbol" %in% names(rpkm_gs)) {
+  stop("rpkm_gs must contain a symbol column.", call. = FALSE)
+}
+if (!is.data.frame(metadata)) metadata <- as.data.frame(metadata, check.names = FALSE)
+if (is.null(rownames(metadata))) {
+  stop("metadata must have sample identifiers as row names.", call. = FALSE)
+}
+if (!main_varname %in% names(metadata)) {
+  stop("The main variable is absent from metadata: ", main_varname, call. = FALSE)
+}
+
+sample_columns <- setdiff(names(rpkm_gs), "symbol")
+common_samples <- intersect(sample_columns, rownames(metadata))
+if (!length(common_samples)) {
+  stop("rpkm_gs and metadata have no sample identifiers in common.", call. = FALSE)
+}
+
+missing_metadata <- setdiff(sample_columns, rownames(metadata))
+missing_expression <- setdiff(rownames(metadata), sample_columns)
+if (length(missing_metadata)) {
+  warning("Dropping RPKM columns without metadata: ", paste(missing_metadata, collapse = ", "))
+}
+if (length(missing_expression)) {
+  warning("Ignoring metadata rows without corrected RPKM values: ", paste(missing_expression, collapse = ", "))
+}
+
+plot_genes <- unique(as.character(top100$symbol))
+plot_genes <- plot_genes[plot_genes %in% as.character(rpkm_gs$symbol)]
+if (!length(plot_genes)) {
+  stop("None of the top100 symbols are present in rpkm_gs.", call. = FALSE)
+}
+
+plot_table <- rpkm_gs[
+  match(plot_genes, rpkm_gs$symbol),
+  c("symbol", common_samples),
+  drop = FALSE
+]
+
+plot_table_long <- tidyr::pivot_longer(
+  plot_table,
+  cols = tidyselect::all_of(common_samples),
+  names_to = "sample_id",
+  values_to = "rpkm"
+)
+plot_table_long$trt <- metadata[
+  plot_table_long$sample_id,
+  main_varname,
+  drop = TRUE
+]
+
+main_variable <- metadata[common_samples, main_varname, drop = TRUE]
+if (is.factor(main_variable)) {
+  treatment_levels <- levels(droplevels(main_variable))
+} else {
+  treatment_levels <- unique(as.character(main_variable))
+}
+plot_table_long$trt <- factor(
+  as.character(plot_table_long$trt),
+  levels = treatment_levels
+)
+plot_table_long$symbol <- factor(
+  as.character(plot_table_long$symbol),
+  levels = plot_genes
+)
+
+points_colour <- "red"
+n_plot_cols <- 12L
+bar_colour <- grDevices::colorRampPalette(c(points_colour, "white"))(3L)[2L]
+
+mean_standard_error <- function(x) {
+  x <- x[is.finite(x)]
+  n <- length(x)
+  if (!n) return(data.frame(y = NA_real_, ymin = NA_real_, ymax = NA_real_))
+  mean_value <- mean(x)
+  standard_error <- if (n > 1L) stats::sd(x) / sqrt(n) else 0
+  data.frame(
+    y = mean_value,
+    ymin = mean_value - standard_error,
+    ymax = mean_value + standard_error
+  )
+}
+
+set.seed(100)
+p <- ggplot2::ggplot(
+  plot_table_long,
+  ggplot2::aes(x = .data$trt, y = .data$rpkm)
+) +
+  ggplot2::stat_summary(
+    fun = mean,
+    geom = "bar",
+    linewidth = 0,
+    fill = bar_colour,
+    width = 0.8,
+    na.rm = TRUE
+  ) +
+  ggplot2::stat_summary(
+    fun.data = mean_standard_error,
+    geom = "errorbar",
+    linewidth = 0.35,
+    width = 0.2,
+    colour = bar_colour,
+    na.rm = TRUE
+  ) +
+  ggplot2::geom_jitter(
+    colour = points_colour,
+    size = 1,
+    width = 0.25,
+    height = 0,
+    na.rm = TRUE
+  ) +
+  ggplot2::scale_y_continuous(
+    expand = ggplot2::expansion(mult = c(0, 0.1))
+  ) +
+  ggplot2::facet_wrap(
+    ggplot2::vars(.data$symbol),
+    scales = "free_y",
+    ncol = n_plot_cols
+  ) +
+  ggplot2::theme_classic(base_size = 8) +
+  ggplot2::labs(y = "Expression (corrected RPKM)", x = NULL) +
+  ggplot2::theme(
+    legend.position = "none",
+    axis.text.x = ggplot2::element_text(angle = 30, hjust = 1)
+  )
+
+print(p)
+
+n_facets_y <- ceiling(length(plot_genes) / n_plot_cols)
+pdf_h_mm <- 10 + 40 * n_facets_y
+n_treatments <- max(1L, length(treatment_levels))
+pdf_w_mm <- n_plot_cols * (22 + 6 * n_treatments)
+
+barplot_pdf <- sub(
+  "_top100_heatmap\\.pdf$",
+  "_top100_barplots.pdf",
+  out_heatmap_pdf,
+  ignore.case = TRUE
+)
+if (identical(barplot_pdf, out_heatmap_pdf)) {
+  barplot_pdf <- sub(
+    "\\.pdf$",
+    "_barplots.pdf",
+    out_heatmap_pdf,
+    ignore.case = TRUE
+  )
+}
+dir.create(dirname(barplot_pdf), recursive = TRUE, showWarnings = FALSE)
+
+ggplot2::ggsave(
+  filename = barplot_pdf,
+  plot = p,
+  width = pdf_w_mm,
+  height = pdf_h_mm,
+  units = "mm",
+  limitsize = FALSE
+)
+```

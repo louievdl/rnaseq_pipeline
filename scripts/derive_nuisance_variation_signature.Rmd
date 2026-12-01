@@ -1,0 +1,354 @@
+---
+title: "Derive marker-gene signatures of nuisance variation"
+code_author: "Louie van de Lagemaat"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    self_contained: true
+    toc: true
+    toc_depth: 2
+params:
+  counts_xlsx: "counts.xlsx"
+  main_var: "trt_time"
+  xlsx_csheet: "raw_counts"
+  xlsx_ssheet: "sample_metadata"
+  xlsx_gsheet: "gene_metadata"
+  out_table: "out.csv"
+---
+
+This standalone analysis reads an RNA-seq pipeline workbook, filters and normalises its raw counts, estimates surrogate variables while protecting the configured biological variable, and exports both sample-level covariates and gene-level signatures.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+required_parameter_names <- c(
+  "counts_xlsx", "main_var", "xlsx_csheet", "xlsx_ssheet",
+  "xlsx_gsheet", "out_table"
+)
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) {
+  stop(
+    "Missing required parameters: ",
+    paste(missing_parameter_names, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+# Stable copies support interactive reuse if RStudio recreates `params` from YAML.
+params_counts_xlsx <- as.character(params$counts_xlsx)
+params_main_var <- as.character(params$main_var)
+params_xlsx_csheet <- as.character(params$xlsx_csheet)
+params_xlsx_ssheet <- as.character(params$xlsx_ssheet)
+params_xlsx_gsheet <- as.character(params$xlsx_gsheet)
+params_out_table <- as.character(params$out_table)
+
+analysis_parameters <- list(
+  counts_xlsx = params_counts_xlsx,
+  main_var = params_main_var,
+  xlsx_csheet = params_xlsx_csheet,
+  xlsx_ssheet = params_xlsx_ssheet,
+  xlsx_gsheet = params_xlsx_gsheet,
+  out_table = params_out_table,
+  gene_filter_cpm = 1,
+  gene_filter_min_samples = 3L,
+  sample_count_cutoff = 5000000
+)
+gene_counts_filter_cpm <- analysis_parameters$gene_filter_cpm
+gene_counts_filter_samples <- analysis_parameters$gene_filter_min_samples
+params_sample_counts_cutoff <- analysis_parameters$sample_count_cutoff
+
+required_packages <- c("edgeR", "openxlsx", "sva")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop(
+    "Required packages are unavailable: ",
+    paste(missing_packages, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (!file.exists(params_counts_xlsx)) { # in linux, in RStudio, this may fail. The console and the knit/run mechanisms have different understandings of the working dir
+  stop("Counts workbook does not exist: ", params_counts_xlsx, call. = FALSE)
+}
+if (!nzchar(params_main_var)) stop("main_var must not be empty.", call. = FALSE)
+if (!grepl("\\.csv$", params_out_table, ignore.case = TRUE)) {
+  stop("out_table must have a .csv extension.", call. = FALSE)
+}
+dir.create(dirname(params_out_table), recursive = TRUE, showWarnings = FALSE)
+```
+
+## Import and validate the workbook
+
+```{r import-data, include=FALSE}
+expected_sheets <- c(
+  counts = params_xlsx_csheet,
+  samples = params_xlsx_ssheet,
+  genes = params_xlsx_gsheet
+)
+available_sheets <- openxlsx::getSheetNames(params_counts_xlsx)
+missing_sheets <- setdiff(unname(expected_sheets), available_sheets)
+if (length(missing_sheets)) {
+  stop(
+    "Workbook sheets not found: ", paste(missing_sheets, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+counts_input <- openxlsx::read.xlsx(
+  params_counts_xlsx, sheet = params_xlsx_csheet, colNames = TRUE,
+  check.names = FALSE
+)
+metadata <- openxlsx::read.xlsx(
+  params_counts_xlsx, sheet = params_xlsx_ssheet, colNames = TRUE,
+  check.names = FALSE
+)
+gene_metadata <- openxlsx::read.xlsx(
+  params_counts_xlsx, sheet = params_xlsx_gsheet, colNames = TRUE,
+  check.names = FALSE
+)
+if (nrow(counts_input) == 0L || nrow(metadata) == 0L || nrow(gene_metadata) == 0L) {
+  stop("One or more input sheets contain no data rows.", call. = FALSE)
+}
+if (ncol(counts_input) < 2L || ncol(metadata) < 2L || ncol(gene_metadata) < 1L) {
+  stop("One or more input sheets have too few columns.", call. = FALSE)
+}
+
+# Pipeline workbooks place gene and sample identifiers in their first columns.
+gene_ids_from_counts <- as.character(counts_input[[1]])
+if (all(is.na(gene_ids_from_counts)) || anyDuplicated(gene_ids_from_counts)) {
+  stop("The first raw-count column must contain unique gene identifiers.", call. = FALSE)
+}
+counts_df <- counts_input[-1]
+
+sample_ids <- as.character(metadata[[1]])
+if (anyNA(sample_ids) || any(!nzchar(sample_ids)) || anyDuplicated(sample_ids)) {
+  stop("The first sample-metadata column must contain unique, non-empty sample IDs.", call. = FALSE)
+}
+rownames(metadata) <- sample_ids
+
+names(gene_metadata)[1] <- "Geneid"
+gene_ids <- as.character(gene_metadata$Geneid)
+if (nrow(counts_df) != nrow(gene_metadata)) {
+  stop(
+    "Raw counts and gene metadata have different row counts: ",
+    nrow(counts_df), " and ", nrow(gene_metadata), ".",
+    call. = FALSE
+  )
+}
+# Validate the pipeline row-order contract whenever both sheets supply IDs.
+if (!all(is.na(gene_ids_from_counts)) && !identical(gene_ids_from_counts, gene_ids)) {
+  stop(
+    "Gene identifiers in the raw-count and gene-metadata sheets are not identical and in the same order.",
+    call. = FALSE
+  )
+}
+missing_gene_ids <- is.na(gene_ids) | !nzchar(gene_ids)
+gene_ids[missing_gene_ids] <- paste0("unknown_", seq_len(sum(missing_gene_ids)))
+gene_ids <- make.unique(gene_ids, sep = "_")
+gene_metadata$Geneid <- gene_ids
+rownames(gene_metadata) <- gene_ids
+rownames(counts_df) <- gene_ids
+
+common_samples <- intersect(names(counts_df), rownames(metadata))
+if (!length(common_samples)) {
+  stop("Counts and sample metadata have no sample IDs in common.", call. = FALSE)
+}
+missing_metadata <- setdiff(names(counts_df), rownames(metadata))
+missing_counts <- setdiff(rownames(metadata), names(counts_df))
+counts_df <- counts_df[, common_samples, drop = FALSE]
+metadata <- metadata[common_samples, , drop = FALSE]
+
+if (!params_main_var %in% names(metadata)) {
+  stop("main_var is absent from sample metadata: ", params_main_var, call. = FALSE)
+}
+if (anyNA(metadata[[params_main_var]])) {
+  stop("main_var contains missing values: ", params_main_var, call. = FALSE)
+}
+metadata[[params_main_var]] <- factor(metadata[[params_main_var]])
+if (nlevels(metadata[[params_main_var]]) < 2L) {
+  stop("main_var must contain at least two observed levels.", call. = FALSE)
+}
+
+counts_matrix <- as.matrix(counts_df)
+storage.mode(counts_matrix) <- "numeric"
+if (any(!is.finite(counts_matrix)) || any(counts_matrix < 0)) {
+  stop("Raw counts must be finite and non-negative.", call. = FALSE)
+}
+if (any(abs(counts_matrix - round(counts_matrix)) > .Machine$double.eps^0.5)) {
+  warning("Raw counts include non-integer values; edgeR and svaseq usually expect integer counts.")
+}
+```
+
+The workbook contained `r nrow(counts_matrix)` genes and `r ncol(counts_matrix)` matched samples. `r length(missing_metadata)` count columns lacked metadata, and `r length(missing_counts)` metadata rows lacked counts; these unmatched entries were excluded.
+
+## Filter and normalise counts
+
+```{r filter-normalise, include=FALSE}
+data_dgel <- edgeR::DGEList(
+  counts = counts_matrix,
+  samples = metadata,
+  genes = gene_metadata
+)
+initial_genes <- nrow(data_dgel)
+initial_samples <- ncol(data_dgel)
+
+keep_genes <- rowSums(edgeR::cpm(data_dgel) > gene_counts_filter_cpm) >=
+  gene_counts_filter_samples
+data_dgel <- data_dgel[keep_genes, , keep.lib.sizes = FALSE]
+if (nrow(data_dgel) == 0L) stop("All genes failed the CPM filter.", call. = FALSE)
+
+sample_totals <- colSums(data_dgel$counts)
+keep_samples <- sample_totals > params_sample_counts_cutoff
+removed_samples <- names(keep_samples)[!keep_samples]
+data_dgel <- data_dgel[, keep_samples, keep.lib.sizes = FALSE]
+if (ncol(data_dgel) < 3L) {
+  stop("Fewer than three samples remain after sample-count filtering.", call. = FALSE)
+}
+if (nlevels(droplevels(data_dgel$samples[[params_main_var]])) < 2L) {
+  stop("Sample filtering left fewer than two levels of main_var.", call. = FALSE)
+}
+data_dgel$samples[[params_main_var]] <- droplevels(data_dgel$samples[[params_main_var]])
+data_dgel <- edgeR::calcNormFactors(data_dgel)
+```
+
+`r initial_genes - nrow(data_dgel)` genes failed the requirement of more than `r gene_counts_filter_cpm` CPM in at least `r gene_counts_filter_samples` samples. `r initial_samples - ncol(data_dgel)` samples had no more than `r format(params_sample_counts_cutoff, scientific = FALSE)` retained counts.
+
+`r if (length(removed_samples)) paste0("Removed samples: ", paste(removed_samples, collapse = ", "), ".") else "No samples were removed by the total-count filter."`
+
+## Estimate surrogate variables
+
+```{r estimate-surrogate-variables, include=FALSE}
+expr_cpm <- edgeR::cpm(data_dgel, normalized.lib.sizes = TRUE, log = FALSE)
+expr_log_cpm <- log2(expr_cpm + 1)
+
+model_formula <- stats::reformulate(params_main_var)
+mod <- stats::model.matrix(model_formula, data = data_dgel$samples)
+mod0 <- stats::model.matrix(~1, data = data_dgel$samples)
+if (qr(mod)$rank < ncol(mod)) {
+  stop("The protected biological model matrix is not full rank.", call. = FALSE)
+}
+# svaseq requires residual degrees of freedom beyond the protected model.
+if (nrow(mod) <= ncol(mod) + 1L) {
+  stop(
+    "Too few samples remain to estimate surrogate variables after protecting main_var.",
+    call. = FALSE
+  )
+}
+
+set.seed(1)
+svseq <- sva::svaseq(expr_log_cpm, mod = mod, mod0 = mod0)
+if (is.null(svseq$sv) || ncol(as.matrix(svseq$sv)) == 0L) {
+  stop("svaseq did not estimate any surrogate variables.", call. = FALSE)
+}
+sv_matrix <- as.matrix(svseq$sv)
+colnames(sv_matrix) <- paste0("SV", seq_len(ncol(sv_matrix)))
+rownames(sv_matrix) <- colnames(data_dgel)
+
+sv_table <- data.frame(
+  sample_id = rownames(data_dgel$samples),
+  data_dgel$samples,
+  sv_matrix,
+  row.names = NULL,
+  check.names = FALSE
+)
+utils::write.csv(sv_table, params_out_table, row.names = FALSE, quote = FALSE)
+```
+
+Estimated `r ncol(sv_matrix)` surrogate variable(s) from `r ncol(data_dgel)` samples while protecting `r params_main_var`.
+
+## Derive gene-level nuisance signatures
+
+```{r derive-gene-signatures, include=FALSE}
+# Per-gene multiple regression against all surrogate variables. qr.coef() avoids
+# repeatedly constructing lm objects and is substantially faster for many genes.
+design_sv <- cbind(`(Intercept)` = 1, sv_matrix)
+qr_sv <- qr(design_sv)
+coefficient_matrix <- matrix(
+  NA_real_,
+  nrow = nrow(expr_log_cpm),
+  ncol = ncol(design_sv),
+  dimnames = list(rownames(expr_log_cpm), colnames(design_sv))
+)
+t_matrix <- p_matrix <- coefficient_matrix
+rsquared <- model_p <- rep(NA_real_, nrow(expr_log_cpm))
+
+for (gene_index in seq_len(nrow(expr_log_cpm))) {
+  response <- as.numeric(scale(expr_log_cpm[gene_index, ]))
+  if (all(!is.finite(response)) || stats::sd(expr_log_cpm[gene_index, ]) == 0) next
+
+  coefficients <- qr.coef(qr_sv, response)
+  fitted_values <- as.vector(design_sv %*% coefficients)
+  residuals <- response - fitted_values
+  df_residual <- nrow(design_sv) - qr_sv$rank
+  rss <- sum(residuals^2)
+  tss <- sum((response - mean(response))^2)
+  rsquared[gene_index] <- if (tss > 0) 1 - rss / tss else NA_real_
+
+  if (df_residual > 0L) {
+    sigma2 <- rss / df_residual
+    covariance <- chol2inv(qr.R(qr_sv)) * sigma2
+    standard_errors <- sqrt(diag(covariance))
+    t_values <- coefficients / standard_errors
+    p_values <- 2 * stats::pt(abs(t_values), df = df_residual, lower.tail = FALSE)
+    coefficient_matrix[gene_index, ] <- coefficients
+    t_matrix[gene_index, ] <- t_values
+    p_matrix[gene_index, ] <- p_values
+
+    predictor_df <- qr_sv$rank - 1L
+    if (predictor_df > 0L && is.finite(rsquared[gene_index]) && rsquared[gene_index] < 1) {
+      f_statistic <- (rsquared[gene_index] / predictor_df) /
+        ((1 - rsquared[gene_index]) / df_residual)
+      model_p[gene_index] <- stats::pf(
+        f_statistic, predictor_df, df_residual, lower.tail = FALSE
+      )
+    }
+  }
+}
+
+gene_symbols <- rownames(expr_log_cpm)
+out_dfs <- list(
+  overall_model_TT = data.frame(
+    symbol = gene_symbols,
+    est = rsquared,
+    t = rsquared,
+    rsq = rsquared,
+    p = model_p,
+    stringsAsFactors = FALSE
+  )
+)
+for (sv_name in colnames(sv_matrix)) {
+  out_dfs[[paste0(sv_name, "_TT")]] <- data.frame(
+    symbol = gene_symbols,
+    est = coefficient_matrix[, sv_name],
+    t = t_matrix[, sv_name],
+    p = p_matrix[, sv_name],
+    stringsAsFactors = FALSE
+  )
+}
+
+signature_xlsx <- sub("\\.csv$", ".xlsx", params_out_table, ignore.case = TRUE)
+openxlsx::write.xlsx(out_dfs, file = signature_xlsx, rowNames = FALSE)
+
+analysis_rda <- sub("\\.csv$", ".rda", params_out_table, ignore.case = TRUE)
+save(
+  list = setdiff(ls(), "params"),
+  file = analysis_rda
+)
+```
+
+## Outputs
+
+- Sample metadata and estimated surrogate variables: `r params_out_table`
+- Gene-level nuisance signatures: `r signature_xlsx`
+- Reusable R analysis state: `r analysis_rda`
+
+The Excel workbook retains the enrichment-pipeline convention of sheets ending in `_TT`. `overall_model_TT` ranks genes by variance explained by all surrogate variables, while each `SVn_TT` sheet reports the coefficient, t-statistic and p-value for that individual surrogate variable.
+
+## Session information
+
+```{r session-info}
+print(sessionInfo())
+if (length(warnings())) print(warnings())
+```

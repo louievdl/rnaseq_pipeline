@@ -1,0 +1,335 @@
+---
+title: "Analysis of ERCC counts"
+author: "Louie van de Lagemaat"
+date: "`r Sys.Date()`"
+params:
+  count_dir:
+    - "../views/hisat2/ERCC/S346"
+    - "../views/hisat2/ERCC/S347"
+  metadata: "../data/metadata.csv"
+  dilution: 0.001
+  spike_vol: 4
+  rna_mass: 0.1
+  fdr_thresh: 0.05
+  out_pdf: "../views/hisat2/ERCC/ercc_plots.pdf"
+  proj_scripts_dir: "."
+output:
+  html_document:
+    self_contained: false
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+# Snapshot render-time parameters so that a YAML-created `params` object cannot
+# overwrite the values used by a completed analysis loaded later in RStudio.
+required_parameter_names <- c(
+  "count_dir", "metadata", "dilution", "spike_vol", "rna_mass",
+  "fdr_thresh", "out_pdf", "proj_scripts_dir"
+)
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) {
+  stop(
+    "Missing required render parameters: ",
+    paste(missing_parameter_names, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+params_count_dir <- as.character(params$count_dir)
+params_metadata <- as.character(params$metadata)
+params_dilution <- as.numeric(params$dilution)
+params_spike_vol <- as.numeric(params$spike_vol)
+params_rna_mass <- as.numeric(params$rna_mass)
+params_fdr_thresh <- as.numeric(params$fdr_thresh)
+params_out_pdf <- as.character(params$out_pdf)
+params_proj_scripts_dir <- as.character(params$proj_scripts_dir)
+
+ercc_parameters <- list(
+  count_dir = params_count_dir,
+  metadata = params_metadata,
+  dilution = params_dilution,
+  spike_vol = params_spike_vol,
+  rna_mass = params_rna_mass,
+  fdr_thresh = params_fdr_thresh,
+  out_pdf = params_out_pdf,
+  proj_scripts_dir = params_proj_scripts_dir
+)
+
+numeric_parameters <- c(
+  dilution = params_dilution,
+  spike_vol = params_spike_vol,
+  rna_mass = params_rna_mass,
+  fdr_thresh = params_fdr_thresh
+)
+if (any(!is.finite(numeric_parameters))) {
+  stop("ERCC numeric parameters must all be finite.", call. = FALSE)
+}
+if (params_dilution <= 0 || params_spike_vol <= 0 || params_rna_mass <= 0) {
+  stop("dilution, spike_vol and rna_mass must be greater than zero.", call. = FALSE)
+}
+if (params_fdr_thresh <= 0 || params_fdr_thresh > 1) {
+  stop("fdr_thresh must lie in (0, 1].", call. = FALSE)
+}
+
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.keep = "none"
+)
+knitr::opts_knit$set(root.dir = params_proj_scripts_dir)
+
+required_packages <- c("erccdashboard", "data.table")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop(
+    "Required R packages are unavailable in the HPC R environment: ",
+    paste(missing_packages, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+dir.create(dirname(params_out_pdf), recursive = TRUE, showWarnings = FALSE)
+```
+
+## Input data
+
+```{r import-counts}
+read_featurecounts_ercc <- function(path) {
+  table <- data.table::fread(
+    path,
+    skip = 1L,
+    header = TRUE,
+    sep = "\t",
+    quote = "\"",
+    data.table = FALSE,
+    check.names = FALSE
+  )
+  required_columns <- c("Geneid", "Chr", "Start", "End", "Strand", "Length")
+  missing_columns <- setdiff(required_columns, names(table))
+  if (length(missing_columns)) {
+    stop(
+      "Malformed featureCounts file ", path, "; missing columns: ",
+      paste(missing_columns, collapse = ", "),
+      call. = FALSE
+    )
+  }
+  count_columns <- setdiff(names(table), required_columns)
+  if (length(count_columns) != 1L) {
+    stop(
+      "Expected one count column in ", path, "; found ",
+      length(count_columns), ".",
+      call. = FALSE
+    )
+  }
+  sample_id <- sub("_count$", "", basename(path))
+  result <- table[, c("Geneid", count_columns), drop = FALSE]
+  names(result) <- c("Geneid", sample_id)
+  result
+}
+
+if (!length(params_count_dir) || any(!dir.exists(params_count_dir))) {
+  stop(
+    "One or more ERCC count directories do not exist: ",
+    paste(params_count_dir[!dir.exists(params_count_dir)], collapse = ", "),
+    call. = FALSE
+  )
+}
+if (!file.exists(params_metadata)) {
+  stop("Metadata file does not exist: ", params_metadata, call. = FALSE)
+}
+
+count_files <- unlist(
+  lapply(
+    params_count_dir,
+    list.files,
+    pattern = "_count$",
+    full.names = TRUE
+  ),
+  use.names = FALSE
+)
+count_files <- sort(unique(count_files))
+if (!length(count_files)) {
+  stop(
+    "No files ending in '_count' were found in: ",
+    paste(params_count_dir, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+count_tables <- lapply(count_files, read_featurecounts_ercc)
+ercc_counts <- Reduce(
+  function(x, y) merge(x, y, by = "Geneid", all = TRUE, sort = FALSE),
+  count_tables
+)
+if (anyNA(ercc_counts[-1])) {
+  stop(
+    "ERCC count files do not contain identical Geneid sets; merged counts contain missing values.",
+    call. = FALSE
+  )
+}
+if (anyDuplicated(ercc_counts$Geneid)) {
+  stop("Duplicate Geneid values were found in the ERCC count tables.", call. = FALSE)
+}
+
+metadata <- read.csv(
+  params_metadata,
+  row.names = 1,
+  check.names = FALSE,
+  comment.char = "#",
+  stringsAsFactors = FALSE
+)
+ercc_columns <- which(tolower(names(metadata)) == "ercc")
+if (!length(ercc_columns)) {
+  stop("No column named 'ercc' was found in the metadata.", call. = FALSE)
+}
+if (length(ercc_columns) > 1L) {
+  stop("More than one case-insensitive 'ercc' metadata column was found.", call. = FALSE)
+}
+names(metadata)[ercc_columns] <- "ercc"
+metadata$ercc <- suppressWarnings(as.integer(metadata$ercc))
+if (anyNA(metadata$ercc) || any(!metadata$ercc %in% c(1L, 2L))) {
+  stop("The ercc metadata column may contain only 1 or 2.", call. = FALSE)
+}
+
+sample_ids <- setdiff(names(ercc_counts), "Geneid")
+missing_metadata <- setdiff(sample_ids, rownames(metadata))
+if (length(missing_metadata)) {
+  stop(
+    "ERCC count samples absent from metadata: ",
+    paste(missing_metadata, collapse = ", "),
+    call. = FALSE
+  )
+}
+metadata_ercc <- metadata[sample_ids, , drop = FALSE]
+
+mix1_samples <- sample_ids[metadata_ercc$ercc == 1L]
+mix2_samples <- sample_ids[metadata_ercc$ercc == 2L]
+if (!length(mix1_samples) || !length(mix2_samples)) {
+  stop("At least one sample is required for each ERCC mix (1 and 2).", call. = FALSE)
+}
+
+# erccdashboard compares two conditions and requires matched replicate counts.
+# Retain a deterministic subset if one mix contains more samples than the other.
+replicates_per_mix <- min(length(mix1_samples), length(mix2_samples))
+dropped_ercc_samples <- c(
+  if (length(mix1_samples) > replicates_per_mix) mix1_samples[-seq_len(replicates_per_mix)] else character(),
+  if (length(mix2_samples) > replicates_per_mix) mix2_samples[-seq_len(replicates_per_mix)] else character()
+)
+mix1_samples <- head(mix1_samples, replicates_per_mix)
+mix2_samples <- head(mix2_samples, replicates_per_mix)
+
+# The dashboard requires Feature followed by COND1_n and COND2_n columns.
+data <- data.frame(
+  Feature = ercc_counts$Geneid,
+  ercc_counts[, mix1_samples, drop = FALSE],
+  ercc_counts[, mix2_samples, drop = FALSE],
+  check.names = FALSE
+)
+names(data) <- c(
+  "Feature",
+  paste0("COND1_", seq_along(mix1_samples)),
+  paste0("COND2_", seq_along(mix2_samples))
+)
+for (column in names(data)[-1]) {
+  data[[column]] <- as.numeric(data[[column]])
+}
+if (any(!is.finite(as.matrix(data[-1])))) {
+  stop("ERCC counts include non-finite values.", call. = FALSE)
+}
+if (any(as.matrix(data[-1]) < 0)) {
+  stop("ERCC counts include negative values.", call. = FALSE)
+}
+```
+
+Loaded `r length(count_files)` featureCounts tables representing `r length(sample_ids)` samples. The dashboard uses `r replicates_per_mix` samples from each ERCC mix.
+
+`r if (length(dropped_ercc_samples)) paste0("To balance the groups, the following samples were omitted: ", paste(dropped_ercc_samples, collapse = ", "), ".") else "No samples were omitted when balancing the ERCC mixes."`
+
+## ERCC dashboard
+
+```{r run-ercc}
+exDat <- tryCatch(
+  erccdashboard::runDashboard(
+    datType = "count",
+    isNorm = FALSE,
+    exTable = data,
+    filenameRoot = params_out_pdf,
+    sample1Name = "COND1",
+    sample2Name = "COND2",
+    erccmix = "RatioPair",
+    erccdilution = params_dilution,
+    spikeVol = params_spike_vol,
+    totalRNAmass = params_rna_mass,
+    choseFDR = params_fdr_thresh
+  ),
+  error = function(error) {
+    stop(
+      "ERCC dashboard failed: ", conditionMessage(error),
+      call. = FALSE
+    )
+  }
+)
+
+ercc_rda <- sub("\\.pdf$", ".rda", params_out_pdf, ignore.case = TRUE)
+save(
+  exDat,
+  data,
+  ercc_counts,
+  metadata_ercc,
+  ercc_parameters,
+  params_count_dir,
+  params_metadata,
+  params_dilution,
+  params_spike_vol,
+  params_rna_mass,
+  params_fdr_thresh,
+  params_out_pdf,
+  params_proj_scripts_dir,
+  file = ercc_rda
+)
+```
+
+The ERCC dashboard completed successfully. Its output root is `r params_out_pdf`. The reusable analysis state was saved to `r ercc_rda`.
+
+## Interpretation guide
+
+### Dynamic range plot
+
+This compares expected log2 concentration with log2 normalised count. A strong positive association is expected. The corresponding data are available in:
+
+```r
+exDat$Results$dynRangeDat
+```
+
+Dynamic range can be expressed as:
+
+\[
+2^{(\text{highest detected concentration} - \text{lowest detected concentration})}
+\]
+
+### ROC plot
+
+The ROC plot compares false-positive and true-positive rates for ERCC differential-expression ratios. An area under the curve of 1 represents perfect discrimination; 0.5 represents chance-level discrimination.
+
+### MA plot
+
+The MA plot compares the estimated expression ratio with average normalised abundance. Open and closed symbols distinguish ERCCs below and above the estimated limit of detection of ratios.
+
+### LODR plot
+
+The LODR plot relates differential-expression p-values to average ERCC counts. The dashboard estimates the abundance at which the upper confidence interval crosses its p-value threshold. The threshold is available in:
+
+```r
+exDat$Results$p.thresh
+```
+
+## R session
+
+```{r session-info, results='markup'}
+print(sessionInfo())
+if (length(warnings())) print(warnings())
+```

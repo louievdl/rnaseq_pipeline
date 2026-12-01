@@ -1,0 +1,67 @@
+### `r paste0("MDS by ", vn, if (nzchar(batch_correction_txt)) paste0(" (", batch_correction_txt, ")") else "")`
+
+```{r mds-plots, fig.width=8.8, fig.height=4.4, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+
+required_objects <- c("vn", "batch_correction_txt", "plot_df", "rslt")
+sink(stderr()); print("dput ls"); print(dput(ls())); print("dput required_objects"); print(dput(required_objects)); sink()
+missing_objects <- setdiff(required_objects, ls())
+sink(stderr()); print("missing_objects"); print(missing_objects); sink()
+
+if (length(missing_objects)) {
+  stop(
+    "mds_plot_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+required_columns <- c("x", "y", "vn", "sample_id")
+missing_columns <- setdiff(required_columns, names(plot_df))
+if (length(missing_columns)) {
+  stop(
+    "plot_df supplied to mds_plot_child.Rmd is missing columns: ",
+    paste(missing_columns, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(rslt$eigen.values) < 2L || !is.finite(sum(rslt$eigen.values))) {
+  stop("The MDS result does not contain two usable eigenvalues.", call. = FALSE)
+}
+
+variance_percent <- 100 * rslt$eigen.values[1:2] / sum(rslt$eigen.values)
+axis_labels <- c(
+  sprintf("Dimension 1 (%.0f%%)", variance_percent[1]),
+  sprintf("Dimension 2 (%.0f%%)", variance_percent[2])
+)
+
+make_mds_label_plot <- function(label_column) {
+  ggplot(
+    plot_df,
+    aes(
+      x = .data$x,
+      y = .data$y,
+      colour = .data[[label_column]],
+      label = .data[[label_column]]
+    )
+  ) +
+    geom_text(check_overlap = FALSE, size = 3) +
+    labs(x = axis_labels[1], y = axis_labels[2]) +
+    theme_classic(base_size = 8) +
+    theme(legend.position = "none")
+}
+
+mds_figures <- list(
+  variable_labels = make_mds_label_plot("vn"),
+  sample_labels = make_mds_label_plot("sample_id")
+)
+
+print(
+  ggpubr::ggarrange(
+    plotlist = mds_figures,
+    nrow = 1,
+    ncol = 2,
+    labels = "AUTO"
+  )
+)
+```

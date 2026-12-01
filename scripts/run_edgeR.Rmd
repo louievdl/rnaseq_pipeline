@@ -1,0 +1,587 @@
+---
+title: "`r basename(dirname(params$proj_scripts_dir))`: Analysis of RNA-seq counts"
+code_author: "Louie van de Lagemaat"
+author: "`r {x <- strsplit(params$author_details, ', ', fixed = TRUE)[[1]]; if (length(x) >= 3) paste0(x[3], ' ', x[2], ' (', x[1], '@abdn.ac.uk)') else params$author_details}`"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: cerulean
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    self_contained: false
+params:
+  author_details: ""
+  count_dir:
+    - "../results/hisat2"
+#    - "../results/hisat2/SXXX"
+#    - "../results/hisat2/SXXX"
+  metadata: "metadata.csv"
+# alternative way to input counts, xlsx spreadsheet. specifying file name and counts, sample metadata and gene metadata sheet names
+  counts_xlsx: "f:../data/out_GroupBatchesVisit_counts.xlsx|g:gene_metadata|s:sample_metadata|c:raw_counts"
+# number of reads required to be mapped to genes per sample
+  sample_counts_cutoff: 5000000
+# gene counts filter is defined by two values, CPM threshold and number of samples it is to be observed in
+  gene_counts_filter: "1,3"
+# varname is a comma-sep list of variable names; first var is a single var or group var representing groups to be compared; rest of vars are batch, of which up to 2 can be corrected in plots
+  varname: "group,batch"
+# contrasts_txt is a pipe-sep list of contrasts, each optionally with parens and weights and a ContrastName= prefix
+  contrasts_txt: "treat1-control|treat2-control"
+  lfc_thresh: 0
+  fdr_thresh: 0.05
+  org_db: "org.Hs.eg.db"
+  key_type: "SYMBOL"
+  do_enrichment: "true"
+  ncbi_key: "ENTREZID"
+  kegg_org: "hsa"
+  msig_org: "Homo sapiens"
+  msig_cats: "C2,C5,H"
+  out_pdf: "results/out_group.pdf"
+  proj_scripts_dir: "."
+  rmd_dir: "."
+  user_gene_lists_file: ""
+---
+
+## Overview
+
+RNA-seq counts were analysed with **edgeR** using the model variables `r params$varname` and the requested contrasts `r gsub("|", ", ", params$contrasts_txt, fixed = TRUE)`. Differential expression calls require FDR < `r params$fdr_thresh` and absolute log2 fold change > `r params$lfc_thresh`.
+
+```{r setup, include=FALSE}
+# Snapshot all render parameters immediately. RStudio may later reconstruct or
+# replace `params` from the YAML defaults, whereas these stable objects retain
+# the values used for this analysis and are saved in the analysis workspace.
+required_parameter_names <- c(
+  "author_details", "count_dir", "metadata", "counts_xlsx",
+  "sample_counts_cutoff", "gene_counts_filter", "varname",
+  "contrasts_txt", "lfc_thresh", "fdr_thresh", "org_db", "key_type",
+  "do_enrichment", "ncbi_key", "kegg_org", "msig_org", "msig_cats",
+  "out_pdf", "proj_scripts_dir", "rmd_dir", "user_gene_lists_file"
+)
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) {
+  stop(
+    "Missing required render parameters: ",
+    paste(missing_parameter_names, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+params_author_details <- params$author_details
+params_count_dir <- params$count_dir
+params_metadata <- params$metadata
+params_counts_xlsx <- params$counts_xlsx
+params_sample_counts_cutoff <- params$sample_counts_cutoff
+params_gene_counts_filter <- params$gene_counts_filter
+params_varname <- params$varname
+params_contrasts_txt <- params$contrasts_txt
+params_lfc_thresh <- params$lfc_thresh
+params_fdr_thresh <- params$fdr_thresh
+params_org_db <- params$org_db
+params_key_type <- params$key_type
+params_do_enrichment <- params$do_enrichment
+params_ncbi_key <- params$ncbi_key
+params_kegg_org <- params$kegg_org
+params_msig_org <- params$msig_org
+params_msig_cats <- params$msig_cats
+params_out_pdf <- params$out_pdf
+params_proj_scripts_dir <- params$proj_scripts_dir
+params_rmd_dir <- params$rmd_dir
+params_user_gene_lists_file <- params$user_gene_lists_file
+
+pipeline_parameters <- list(
+  author_details = params_author_details,
+  count_dir = params_count_dir,
+  metadata = params_metadata,
+  counts_xlsx = params_counts_xlsx,
+  sample_counts_cutoff = params_sample_counts_cutoff,
+  gene_counts_filter = params_gene_counts_filter,
+  varname = params_varname,
+  contrasts_txt = params_contrasts_txt,
+  lfc_thresh = params_lfc_thresh,
+  fdr_thresh = params_fdr_thresh,
+  org_db = params_org_db,
+  key_type = params_key_type,
+  do_enrichment = params_do_enrichment,
+  ncbi_key = params_ncbi_key,
+  kegg_org = params_kegg_org,
+  msig_org = params_msig_org,
+  msig_cats = params_msig_cats,
+  out_pdf = params_out_pdf,
+  proj_scripts_dir = params_proj_scripts_dir,
+  rmd_dir = params_rmd_dir,
+  user_gene_lists_file = params_user_gene_lists_file
+)
+knitr::opts_chunk$set(
+  echo = FALSE, message = FALSE, warning = NA, results = FALSE,
+  fig.keep = "high", fig.show = "asis", fig.width = 6, fig.height = 6,
+  fig.path = "figure-html/"
+)
+knitr::opts_knit$set(
+  root.dir = params_proj_scripts_dir,
+  base.dir = file.path(params_proj_scripts_dir, "..", "results")
+)
+options(knitr.duplicate.label = "allow")
+
+library(edgeR)
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(openxlsx)
+library(plotly)
+library(ggrastr)
+library(clusterProfiler)
+
+log_console <- function(...) {
+  cat(paste0(..., collapse = ""), "\n", file = stderr())
+}
+abortf <- function(fmt, ...) stop(sprintf(fmt, ...), call. = FALSE)
+flag_true <- function(x) tolower(as.character(x)) %in% c("true", "t", "1", "yes", "y")
+
+parse_pair <- function(x, label) {
+  z <- trimws(strsplit(x, ",", fixed = TRUE)[[1]])
+  if (length(z) != 2L || any(!nzchar(z)) || anyNA(suppressWarnings(as.numeric(z)))) {
+    abortf("%s must contain two comma-separated numeric values; received '%s'.", label, x)
+  }
+  as.numeric(z)
+}
+
+parse_xlsx_spec <- function(x) {
+  if (!nzchar(x)) return(NULL)
+  fields <- strsplit(x, "|", fixed = TRUE)[[1]]
+  values <- setNames(sub("^[fgsc]:", "", fields), substr(fields, 1, 1))
+  required <- c("f", "g", "s", "c")
+  if (!all(required %in% names(values))) {
+    abortf("counts_xlsx must define f:, g:, s: and c: fields; received '%s'.", x)
+  }
+  list(file = values[["f"]], genes = values[["g"]], samples = values[["s"]], counts = values[["c"]])
+}
+
+make_unique_gene_ids <- function(x) {
+  x <- as.character(x)
+  missing <- is.na(x) | !nzchar(x)
+  x[missing] <- paste0("unknown_", seq_len(sum(missing)))
+  make.unique(x, sep = "_")
+}
+
+read_featurecounts_file <- function(path) {
+  x <- fread(path, skip = 1L, data.table = FALSE, check.names = FALSE)
+  if (!"Geneid" %in% names(x)) abortf("FeatureCounts file lacks Geneid: %s", path)
+  count_col <- grep("\\.bam$", names(x), value = TRUE)
+  if (length(count_col) != 1L) count_col <- tail(names(x), 1L)
+  names(x)[names(x) == count_col] <- sub("_count$", "", basename(path))
+  x$Geneid <- as.character(x$Geneid)
+  x
+}
+
+load_from_featurecounts <- function(dirs, metadata_file) {
+  files <- unlist(lapply(dirs, list.files, pattern = "_count$", full.names = TRUE), use.names = FALSE)
+  if (!length(files)) abortf("No files ending '_count' were found in: %s", paste(dirs, collapse = ", "))
+  tables <- lapply(files, read_featurecounts_file)
+  annotation_cols <- c("Geneid", "Chr", "Start", "End", "Strand", "Length")
+  merged <- Reduce(function(a, b) full_join(a, b, by = annotation_cols), tables)
+  gene_metadata <- merged[, annotation_cols, drop = FALSE]
+  counts <- merged[, setdiff(names(merged), annotation_cols), drop = FALSE]
+  samples <- read.csv(metadata_file, row.names = 1, check.names = FALSE, comment.char = "#")
+  list(counts = counts, samples = samples, genes = gene_metadata)
+}
+
+load_from_xlsx <- function(spec) {
+  counts <- read.xlsx(spec$file, sheet = spec$counts, check.names = FALSE)
+  samples <- read.xlsx(spec$file, sheet = spec$samples, check.names = FALSE)
+  genes <- read.xlsx(spec$file, sheet = spec$genes, check.names = FALSE)
+  if (ncol(counts) < 2L || ncol(samples) < 2L || ncol(genes) < 1L) abortf("One or more XLSX input sheets are empty or malformed.")
+  if (is.character(counts[[1]])) counts <- counts[-1]
+  rownames(samples) <- make.names(samples[[1]], unique = TRUE)
+  common <- intersect(rownames(samples), names(counts))
+  if (!length(common)) abortf("No sample identifiers are shared by the XLSX counts and sample metadata sheets.")
+  samples <- samples[common, , drop = FALSE]
+  counts <- counts[, common, drop = FALSE]
+  names(genes)[1] <- "Geneid"
+  list(counts = counts, samples = samples, genes = genes)
+}
+
+parse_contrasts <- function(text) {
+  entries <- trimws(strsplit(text, "|", fixed = TRUE)[[1]])
+  entries <- entries[nzchar(entries)]
+  formulas <- names_out <- kind <- character()
+  add_one <- function(nm, expr) {
+    terms <- strsplit(expr, "-", fixed = TRUE)[[1]]
+    if (length(terms) < 2L) abortf("Contrast '%s' must contain '-'.", expr)
+    formulas <<- c(formulas, expr)
+    names_out <<- c(names_out, nm)
+    kind <<- c(kind, if (length(terms) == 2L) "SIMPLE" else "COMPLEX")
+  }
+  for (entry in entries) {
+    if (grepl("=", entry, fixed = TRUE)) {
+      p <- strsplit(entry, "=", fixed = TRUE)[[1]]
+      if (length(p) != 2L || grepl(",", p[2], fixed = TRUE)) abortf("Malformed named contrast '%s'.", entry)
+      add_one(p[1], p[2])
+    } else if (grepl(",", entry, fixed = TRUE)) {
+      lev <- trimws(strsplit(entry, ",", fixed = TRUE)[[1]])
+      if (length(lev) < 2L || any(grepl("[+-]", lev))) abortf("Malformed comma-expanded contrast '%s'.", entry)
+      for (i in 2:length(lev)) for (j in seq_len(i - 1L)) add_one(paste0(lev[i], "-", lev[j]), paste0(lev[i], "-", lev[j]))
+    } else add_one(entry, entry)
+  }
+  duplicated_formula <- duplicated(formulas)
+  if (any(duplicated_formula)) warning("Duplicate contrasts removed: ", paste(unique(formulas[duplicated_formula]), collapse = ", "))
+  data.frame(name = names_out[!duplicated_formula], formula = formulas[!duplicated_formula], kind = kind[!duplicated_formula], stringsAsFactors = FALSE)
+}
+
+correct_expression <- function(expr, samples, main_var, correction_vars, offset) {
+  log_expr <- log2(expr + offset)
+  if (!length(correction_vars)) return(log_expr)
+  correction_data <- samples[, correction_vars, drop = FALSE]
+  has_continuous <- any(vapply(correction_data, function(x) is.numeric(x) && !is.integer(x), logical(1)))
+  if (!has_continuous && length(correction_vars) <= 2L) {
+    return(limma::removeBatchEffect(
+      log_expr,
+      batch = correction_data[[1]],
+      batch2 = if (length(correction_vars) == 2L) correction_data[[2]] else NULL,
+      group = factor(samples[[main_var]])
+    ))
+  }
+  full_formula <- reformulate(c(main_var, correction_vars), response = "y", intercept = FALSE)
+  main_formula <- reformulate(main_var, response = "y", intercept = FALSE)
+  corrected <- t(apply(log_expr, 1, function(y) {
+    full_fit <- lm(full_formula, data = transform(samples, y = y))
+    main_fit <- lm(main_formula, data = transform(samples, y = y))
+    fitted(main_fit) + residuals(full_fit)
+  }))
+  dimnames(corrected) <- dimnames(log_expr)
+  corrected
+}
+
+write_tsv <- function(x, path) write.table(x, path, sep = "\t", quote = FALSE, row.names = FALSE, col.names = TRUE)
+
+filter_values <- parse_pair(params_gene_counts_filter, "gene_counts_filter")
+gene_counts_filter_cpm <- filter_values[1]
+gene_counts_filter_samples <- as.integer(filter_values[2])
+if (gene_counts_filter_samples < 1L) abortf("The sample count in gene_counts_filter must be >= 1.")
+
+varname <- trimws(strsplit(params_varname, ",", fixed = TRUE)[[1]])
+main_varname <- varname[1]
+batch_col <- if (length(varname) > 1L) head(varname[-1], 4L) else character()
+msig_cats0 <- trimws(strsplit(params_msig_cats, ",", fixed = TRUE)[[1]])
+
+dir.create(dirname(params_out_pdf), recursive = TRUE, showWarnings = FALSE)
+dir.create(file.path(dirname(params_out_pdf), "txt_tables"), recursive = TRUE, showWarnings = FALSE)
+dir.create(file.path(dirname(params_out_pdf), "enrichment"), recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r import-and-validate, include=FALSE}
+xlsx_spec <- parse_xlsx_spec(params_counts_xlsx)
+input <- if (!is.null(xlsx_spec)) {
+  load_from_xlsx(xlsx_spec)
+} else {
+  if (!length(params_count_dir) || !nzchar(params_metadata)) abortf("Supply either counts_xlsx or count_dir plus metadata.")
+  load_from_featurecounts(params_count_dir, params_metadata)
+}
+
+counts_df <- as.data.frame(input$counts, check.names = FALSE)
+metadata <- as.data.frame(input$samples, check.names = FALSE)
+gene_metadata <- as.data.frame(input$genes, check.names = FALSE)
+
+if (nrow(counts_df) != nrow(gene_metadata)) abortf("Counts and gene metadata have different numbers of rows (%d and %d).", nrow(counts_df), nrow(gene_metadata))
+if (!"Geneid" %in% names(gene_metadata)) abortf("Gene metadata must contain a Geneid column.")
+
+gsyms <- make_unique_gene_ids(gene_metadata$Geneid)
+gene_metadata$Geneid <- gsyms
+rownames(gene_metadata) <- gsyms
+rownames(counts_df) <- gsyms
+
+common_samples <- intersect(names(counts_df), rownames(metadata))
+if (!length(common_samples)) abortf("Counts and metadata have no sample identifiers in common.")
+missing_from_metadata <- setdiff(names(counts_df), rownames(metadata))
+missing_from_counts <- setdiff(rownames(metadata), names(counts_df))
+if (length(missing_from_metadata)) log_console("Ignoring count columns without metadata: ", paste(missing_from_metadata, collapse = ", "))
+if (length(missing_from_counts)) log_console("Ignoring metadata rows without counts: ", paste(missing_from_counts, collapse = ", "))
+counts_df <- counts_df[, common_samples, drop = FALSE]
+metadata <- metadata[common_samples, , drop = FALSE]
+
+missing_vars <- setdiff(varname, names(metadata))
+if (length(missing_vars)) abortf("Variables absent from sample metadata: %s", paste(missing_vars, collapse = ", "))
+for (v in varname) {
+  continuous <- is.numeric(metadata[[v]]) && !is.integer(metadata[[v]]) && v != main_varname
+  if (!continuous) metadata[[v]] <- factor(metadata[[v]])
+}
+if (any(grepl("-", levels(factor(metadata[[main_varname]])), fixed = TRUE))) abortf("Levels of main factor '%s' may not contain '-'.", main_varname)
+
+counts_mtx <- as.matrix(counts_df)
+storage.mode(counts_mtx) <- "numeric"
+data_dgel <- DGEList(counts = counts_mtx, samples = metadata, genes = gene_metadata)
+```
+
+## Quality control
+
+```{r filter-and-normalise, include=FALSE}
+initial_gene_count <- nrow(data_dgel)
+initial_sample_count <- ncol(data_dgel)
+
+keep_gene <- rowSums(cpm(data_dgel) > gene_counts_filter_cpm) >= gene_counts_filter_samples
+removed_gene_ids <- rownames(data_dgel)[!keep_gene]
+data_dgel <- data_dgel[keep_gene, , keep.lib.sizes = FALSE]
+
+sample_totals_after_gene_filter <- colSums(data_dgel$counts)
+keep_sample <- sample_totals_after_gene_filter > params_sample_counts_cutoff
+removed_sample_ids <- names(keep_sample)[!keep_sample]
+data_dgel <- data_dgel[, keep_sample, keep.lib.sizes = FALSE]
+
+if (nrow(data_dgel) == 0L) abortf("All genes failed the CPM filter.")
+if (ncol(data_dgel) < 2L) abortf("Fewer than two samples remain after sample-count filtering.")
+
+metadata <- data_dgel$samples
+data_dgel <- calcNormFactors(data_dgel)
+```
+
+`r initial_gene_count - nrow(data_dgel)` of `r initial_gene_count` genes were removed because they did not exceed `r gene_counts_filter_cpm` CPM in at least `r gene_counts_filter_samples` samples, leaving `r nrow(data_dgel)` genes. `r initial_sample_count - ncol(data_dgel)` of `r initial_sample_count` samples were then removed because their retained gene counts did not exceed `r format(params_sample_counts_cutoff, scientific = FALSE)`, leaving `r ncol(data_dgel)` samples.
+
+`r if (length(removed_sample_ids)) paste0("Removed samples: ", paste(removed_sample_ids, collapse = ", "), ".") else "No samples were removed by the total-count threshold."`
+
+```{r design-and-expression, include=FALSE}
+design_formula <- reformulate(varname, intercept = FALSE)
+design_1 <- model.matrix(design_formula, data = data_dgel$samples)
+colnames(design_1) <- sub(paste0("^", main_varname), "", colnames(design_1))
+if (qr(design_1)$rank < ncol(design_1)) abortf("The design matrix is not full rank; inspect confounding among: %s", paste(varname, collapse = ", "))
+
+data_dgel <- estimateDisp(data_dgel, design_1)
+
+rpkm_mtx <- rpkm(data_dgel, normalized.lib.sizes = TRUE)
+cpm_mtx <- cpm(data_dgel, normalized.lib.sizes = TRUE)
+rpkm <- data.frame(symbol = data_dgel$genes$Geneid, rpkm_mtx, check.names = FALSE)
+cpm_values <- data.frame(symbol = data_dgel$genes$Geneid, cpm_mtx, check.names = FALSE)
+
+rpkm_bc_log <- correct_expression(rpkm_mtx, data_dgel$samples, main_varname, batch_col, offset = 0.03)
+cpm_bc_log <- correct_expression(cpm_mtx, data_dgel$samples, main_varname, batch_col, offset = 0.25)
+rpkm_bc <- pmax(2^rpkm_bc_log - 0.03, 0)
+cpm_bc <- pmax(2^cpm_bc_log - 0.25, 0)
+
+rpkm_gs <- data.frame(symbol = data_dgel$genes$Geneid, rpkm_bc, check.names = FALSE)
+cpm_gs <- data.frame(symbol = data_dgel$genes$Geneid, cpm_bc, check.names = FALSE)
+rpkm_z <- t(scale(t(rpkm_bc_log)))
+rpkm_z[!is.finite(rpkm_z)] <- 0
+max_abs_val <- max(abs(rpkm_z), na.rm = TRUE)
+
+cols_to_keep <- unique(c(main_varname, batch_col))
+meta_cols <- data_dgel$samples[, cols_to_keep, drop = FALSE]
+```
+
+```{r output-counts, results='asis', warning=FALSE}
+output_tables <- list(
+  sample_metadata = data.frame(sample_id = rownames(data_dgel$samples), data_dgel$samples, row.names = NULL, check.names = FALSE),
+  gene_metadata = data_dgel$genes,
+  raw_counts = data.frame(symbol = data_dgel$genes$Geneid, data_dgel$counts, check.names = FALSE),
+  cpm = cpm_values,
+  rpkm = rpkm,
+  cpm_corrected = cpm_gs,
+  rpkm_corrected = rpkm_gs
+)
+
+xlsx_cts <- output_tables
+xlsx_cts_file <- sub("\\.pdf$", "_counts.xlsx", params_out_pdf, ignore.case = TRUE)
+write.xlsx(output_tables, xlsx_cts_file, rowNames = FALSE)
+text_dir <- file.path(dirname(params_out_pdf), "txt_tables")
+write_tsv(output_tables$raw_counts, file.path(text_dir, sub("\\.pdf$", "_counts.txt", basename(params_out_pdf), ignore.case = TRUE)))
+write_tsv(output_tables$cpm, file.path(text_dir, sub("\\.pdf$", "_cpm.txt", basename(params_out_pdf), ignore.case = TRUE)))
+write_tsv(output_tables$rpkm, file.path(text_dir, sub("\\.pdf$", "_rpkm.txt", basename(params_out_pdf), ignore.case = TRUE)))
+write_tsv(output_tables$cpm_corrected, file.path(text_dir, sub("\\.pdf$", "_cpm_corrected.txt", basename(params_out_pdf), ignore.case = TRUE)))
+write_tsv(output_tables$rpkm_corrected, file.path(text_dir, sub("\\.pdf$", "_rpkm_corrected.txt", basename(params_out_pdf), ignore.case = TRUE)))
+cat(sprintf('<div style="text-align:center;margin:20px;padding:15px;border:1px solid #ddd;border-radius:8px"><a href="%s" download><button style="background:#0066cc;color:white;padding:10px 20px;border:0;border-radius:4px">Download %s</button></a><p style="font-size:12px;color:#666">Counts, CPM, RPKM, corrected expression matrices, and metadata</p></div>', basename(xlsx_cts_file), basename(xlsx_cts_file)))
+```
+
+## MDS plots {.tabset}
+
+MDS was performed using up to 30,000 genes. Where correction variables were supplied, a corrected plot preserving the main experimental factor is also shown. Corrected matrices are intended for visualisation and exploratory use; differential expression is fitted to raw counts with correction variables in the design matrix.
+
+```{r mds-plots, results='asis', warning=NA}
+color_seq <- c("brown", "darkorange3", "darkgoldenrod3", "darkolivegreen3", "cyan3", "blue2")
+for (vn in varname) {
+  rslt <- plotMDS(data_dgel, top = 30000, plot = FALSE)
+  mds_colors <- setNames(colorRampPalette(color_seq)(length(unique(data_dgel$samples[[vn]]))), unique(as.character(data_dgel$samples[[vn]])))
+  plot_df <- data.frame(
+    x = rslt$eigen.vectors[, 1], y = rslt$eigen.vectors[, 2],
+    colours = unname(mds_colors[as.character(data_dgel$samples[[vn]])]),
+    vn = data_dgel$samples[[vn]], sample_id = rownames(data_dgel$samples)
+  )
+  batch_correction_txt <- ""
+  cat(knitr::knit_child(file.path(params_rmd_dir, "mds_plot_child.Rmd"), quiet = TRUE), sep = "\n")
+}
+if (length(batch_col)) {
+  vn <- main_varname
+  rslt <- plotMDS(cpm_bc_log, top = 30000, plot = FALSE)
+  mds_colors <- setNames(colorRampPalette(color_seq)(length(unique(data_dgel$samples[[vn]]))), unique(as.character(data_dgel$samples[[vn]])))
+  plot_df <- data.frame(
+    x = rslt$eigen.vectors[, 1], y = rslt$eigen.vectors[, 2],
+    colours = unname(mds_colors[as.character(data_dgel$samples[[vn]])]),
+    vn = data_dgel$samples[[vn]], sample_id = rownames(data_dgel$samples)
+  )
+  batch_correction_txt <- "batch/covariate-corrected"
+  cat(knitr::knit_child(file.path(params_rmd_dir, "mds_plot_child.Rmd"), quiet = TRUE), sep = "\n")
+}
+if (params_fdr_thresh >= 1) {
+  log_console("FDR threshold >= 1: stopping after QC outputs and MDS plots.")
+  knitr::knit_exit()
+}
+```
+
+```{r contrasts-and-fit, include=FALSE}
+contrast_spec <- parse_contrasts(params_contrasts_txt)
+contrasts_vec <- paste0(contrast_spec$kind, ":", contrast_spec$formula)
+contrasts_nms <- contrast_spec$name
+contrasts <- makeContrasts(contrasts = contrast_spec$formula, levels = design_1)
+colnames(contrasts) <- contrasts_nms
+fit_1 <- glmFit(data_dgel, design_1)
+
+xlsx_tt <- list()
+gg_figs <- list()
+pdf(params_out_pdf, height = 50 / 25.4, width = 50 / 25.4)
+
+for (i in seq_len(ncol(contrasts))) {
+  this_contrast <- colnames(contrasts)[i]
+  simple <- contrast_spec$kind[i] == "SIMPLE"
+  contrast_split <- if (simple) strsplit(contrast_spec$formula[i], "-", fixed = TRUE)[[1]] else c("experimental", "control")
+  lrt <- glmLRT(fit_1, contrast = contrasts[, i])
+  top_table <- topTags(lrt, n = Inf)$table
+
+  if (params_key_type == "SYMBOL") {
+    top_table <- data.frame(SYMBOL = top_table$Geneid, top_table, check.names = FALSE)
+  } else {
+    symbol_map <- bitr(top_table$Geneid, fromType = params_key_type, toType = "SYMBOL", OrgDb = params_org_db)
+    top_table <- inner_join(top_table, symbol_map, by = c("Geneid" = params_key_type))
+  }
+  if (params_key_type == params_ncbi_key) {
+    top_table[[params_ncbi_key]] <- top_table$Geneid
+  } else {
+    ncbi_map <- bitr(top_table$SYMBOL, fromType = "SYMBOL", toType = params_ncbi_key, OrgDb = params_org_db)
+    top_table <- full_join(top_table, ncbi_map, by = "SYMBOL")
+  }
+  top_table <- select(top_table, -any_of(c("Chr", "Start", "End", "Strand")))
+  write.table(top_table, file.path(text_dir, paste0("out_", this_contrast, "_LRT_top_table.txt")), sep = "\t", quote = FALSE, row.names = FALSE)
+
+  mean_expr <- 2^top_table$logCPM
+  fold <- 2^top_table$logFC
+  offset <- 0.01
+  ref_mean <- pmax((2 * mean_expr + offset * (1 - fold)) / (1 + fold), 1)
+  other_mean <- pmax(2 * mean_expr - ref_mean, 1)
+  plot_table <- data.frame(
+    entrez_id = top_table[[params_ncbi_key]], symbol = top_table$SYMBOL,
+    Geneid = top_table$Geneid, gene_len = top_table$Length,
+    ref_mean = log2(ref_mean), other_mean = log2(other_mean),
+    log2FoldChange = top_table$logFC, sign_lr = top_table$LR * sign(top_table$logFC),
+    pval = top_table$PValue, logp = -log10(top_table$PValue), padj = top_table$FDR,
+    sig = "ns", stringsAsFactors = FALSE
+  )
+  plot_table$sig[plot_table$log2FoldChange < -params_lfc_thresh & plot_table$padj < params_fdr_thresh] <- "dn"
+  plot_table$sig[plot_table$log2FoldChange > params_lfc_thresh & plot_table$padj < params_fdr_thresh] <- "up"
+  plot_table <- plot_table[!is.na(plot_table$entrez_id) & !is.na(plot_table$symbol), ]
+  plot_table2 <- plot_table
+  plot_table2$log2FoldChange <- signif(plot_table2$log2FoldChange, 3)
+  plot_table2$pval <- signif(plot_table2$pval, 2)
+  selected <- rank(-abs(plot_table2$log2FoldChange), ties.method = "first") <= 100 | rank(-plot_table2$logp, ties.method = "first") <= 100
+  tooltip_table <- plot_table2[selected, ]
+  no_tips_table <- plot_table2[!selected, ]
+  colours <- c(up = "red", ns = "grey70", dn = "#004080")
+
+  p <- ggplot() +
+    geom_point_rast(data = no_tips_table, aes(ref_mean, other_mean, colour = sig), size = 0.3) +
+    geom_point(data = tooltip_table, aes(ref_mean, other_mean, colour = sig, text = paste0(symbol, "<br>log2FC: ", log2FoldChange, "<br>p: ", pval)), size = 0.5) +
+    scale_colour_manual(values = colours) + theme_classic(base_size = 8) + theme(legend.position = "none") +
+    labs(title = this_contrast, x = paste0(contrast_split[2], " expression (log CPM)"), y = paste0(contrast_split[1], " expression (log CPM)"))
+  p2 <- ggplot() +
+    geom_point_rast(data = no_tips_table, aes(log2FoldChange, logp, colour = sig), size = 0.3) +
+    geom_point(data = tooltip_table, aes(log2FoldChange, logp, colour = sig, text = paste0(symbol, "<br>log2FC: ", log2FoldChange, "<br>p: ", pval)), size = 0.5) +
+    scale_colour_manual(values = colours) + theme_classic(base_size = 8) + theme(legend.position = "none") +
+    labs(title = this_contrast, x = "log2 fold change", y = "-log10(p)")
+  print(p); print(p2)
+  gg_figs[[paste0(this_contrast, "_scatter")]] <- p
+  gg_figs[[paste0(this_contrast, "_volcano")]] <- p2
+  xlsx_tt[[paste0(this_contrast, "_TT")]] <- plot_table[order(plot_table$pval), ]
+}
+dev.off()
+
+tt_outfile <- sub("\\.pdf$", ".top_tables.xlsx", params_out_pdf, ignore.case = TRUE)
+write.xlsx(xlsx_tt, tt_outfile, rowNames = FALSE)
+```
+
+## Differential expression plots from LRT {.tabset}
+
+```{r differential-expression-children, results='asis', warning=FALSE}
+for (i in seq_len(ncol(contrasts))) {
+  this_contrast <- colnames(contrasts)[i]
+  fig_list <- list(
+    scatter = gg_figs[[paste0(this_contrast, "_scatter")]],
+    volcano = gg_figs[[paste0(this_contrast, "_volcano")]]
+  )
+  cat(knitr::knit_child(file.path(params_rmd_dir, "expr_plot_child.Rmd"), quiet = TRUE), sep = "\n")
+}
+analysis_rda <- sub("\\.pdf$", ".rda", params_out_pdf, ignore.case = TRUE)
+save(list = setdiff(ls(), "params"), file = analysis_rda)
+```
+
+<!-- close third level tabs -->
+## {.unlisted .unnumbered}
+
+```{r result-downloads, results='asis'}
+cat(sprintf('<div style="text-align:center;margin:20px;padding:15px;border:1px solid #ddd;border-radius:8px"><a href="%s" download><button style="background:#0066cc;color:white;padding:10px 20px;border:0;border-radius:4px">Download %s</button></a> <a href="%s" download><button style="background:#0066cc;color:white;padding:10px 20px;border:0;border-radius:4px">Download %s</button></a><p style="font-size:12px;color:#666">Differential-expression tables and static plots</p></div>', basename(tt_outfile), basename(tt_outfile), basename(params_out_pdf), basename(params_out_pdf)))
+```
+
+```{r enrichment-interface, include=FALSE}
+symbol_col <- "symbol"
+ranking_col <- "sign_lr"
+p_col <- "pval"
+padj_col <- "padj"
+lfc_col <- "log2FoldChange"
+msig_org <- params_msig_org
+kegg_org <- params_kegg_org
+org_db <- params_org_db
+ncbi_key <- params_ncbi_key
+min_ovlp <- 3
+lfc_thresh <- params_lfc_thresh
+fdr_thresh <- params_fdr_thresh
+max_plot_cats <- 50
+enr_pdf <- sub("/results/out", "/results/enrichment/enr", params_out_pdf, fixed = TRUE)
+proj_dir <- params_proj_scripts_dir
+plot_hills <- FALSE
+```
+
+```{r enrichment-child, results='asis', eval=flag_true(params_do_enrichment)}
+enrichment_child_path <- file.path(params_rmd_dir, "..", "..", "enrichment_pipeline", "scripts", "enrichment_child.Rmd")
+cat(knitr::knit_child(enrichment_child_path, quiet = TRUE), sep = "\n")
+```
+
+```{r top-genes, include=FALSE}
+top100 <- dplyr::bind_rows(xlsx_tt) |>
+  dplyr::filter(!is.na(symbol), !is.na(pval)) |>
+  dplyr::arrange(pval) |>
+  dplyr::distinct(symbol, .keep_all = TRUE) |>
+  dplyr::slice_head(n = 100) |>
+  dplyr::select(symbol, pval)
+```
+
+## 100 overall most-significantly changed genes {.tabset}
+
+### Heatmap {.tabset}
+
+```{r top100-heatmap, results='asis', warning=NA}
+out_heatmap_pdf <- sub("\\.pdf$", "_top100_heatmap.pdf", params_out_pdf, ignore.case = TRUE)
+cat(knitr::knit_child(file.path(params_rmd_dir, "model_trt_diffs_pheatmap.Rmd"), quiet = TRUE), sep = "\n")
+```
+
+### Bar plots
+
+```{r top100-barplots, results='asis'}
+cat(knitr::knit_child(file.path(params_rmd_dir, "expr_barplots.Rmd"), quiet = TRUE), sep = "\n")
+```
+
+```{r barplot-download, results='asis'}
+if (exists("barplot_pdf") && file.exists(barplot_pdf)) {
+  cat(sprintf('<div style="text-align:center;margin:20px;padding:15px;border:1px solid #ddd;border-radius:8px"><a href="%s" download><button style="background:#0066cc;color:white;padding:10px 20px;border:0;border-radius:4px">Download %s</button></a><p style="font-size:12px;color:#666">Bar plots for the 100 most significant genes</p></div>', basename(barplot_pdf), basename(barplot_pdf)))
+}
+```
+
+## Library versions
+
+```{r session-info, results=TRUE}
+print(sessionInfo())
+if (length(warnings())) print(warnings())
+```

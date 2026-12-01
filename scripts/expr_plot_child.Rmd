@@ -1,0 +1,90 @@
+### `r this_contrast`
+
+```{r expr-plots, fig.width=8.8, fig.height=4.4, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c("this_contrast", "fig_list", "params_out_pdf")
+sink(stderr()); print("dput ls"); print(dput(ls())); print("dput required_objects"); print(dput(required_objects)); sink()
+missing_objects <- setdiff(required_objects, ls())
+sink(stderr()); print("missing_objects"); print(missing_objects); sink()
+
+if (length(missing_objects)) {
+  stop(
+    "expr_plot_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (is.null(params_out_pdf) || length(params_out_pdf) != 1L || !nzchar(params_out_pdf)) {
+  stop("params_out_pdf must identify the pipeline output PDF.", call. = FALSE)
+}
+if (!is.list(fig_list) || !length(fig_list)) {
+  stop("fig_list must be a non-empty list of ggplot objects.", call. = FALSE)
+}
+if (!all(vapply(fig_list, inherits, logical(1), what = "ggplot"))) {
+  stop("Every element of fig_list must inherit from 'ggplot'.", call. = FALSE)
+}
+
+output_dir <- dirname(params_out_pdf)
+widget_dir <- file.path(output_dir, "figure-html")
+dir.create(widget_dir, recursive = TRUE, showWarnings = FALSE)
+
+safe_contrast_name <- gsub("[^A-Za-z0-9._-]+", "_", this_contrast)
+widget_filename <- paste0(safe_contrast_name, "_dot_volcano.html")
+widget_path <- file.path(widget_dir, widget_filename)
+widget_relpath <- file.path("figure-html", widget_filename)
+widget_relpath <- gsub("\\\\", "/", widget_relpath)
+
+interactive_plots <- lapply(fig_list, function(plot_object) {
+  plotly::ggplotly(
+    plot_object +
+      labs(title = NULL) +
+      theme(
+        legend.position = "none",
+        plot.margin = grid::unit(c(0, 0, 0, 0), "mm"),
+        plot.title = element_blank()
+      ),
+    tooltip = "text"
+  ) |>
+    plotly::layout(
+      xaxis = list(
+        tickfont = list(size = 8),
+        title = list(font = list(size = 12), standoff = 2),
+        automargin = TRUE
+      ),
+      yaxis = list(
+        tickfont = list(size = 8),
+        title = list(font = list(size = 12), standoff = 2),
+        automargin = TRUE
+      ),
+      showlegend = FALSE
+    )
+})
+
+plotly_object <- plotly::subplot(
+  interactive_plots,
+  nrows = 1,
+  margin = c(0.05, 0, 0, 0.20),
+  titleX = TRUE,
+  titleY = TRUE,
+  shareX = FALSE,
+  shareY = FALSE
+)
+
+htmlwidgets::saveWidget(
+  widget = plotly_object,
+  file = widget_path,
+  selfcontained = FALSE,
+  libdir = file.path(widget_dir, "plotly_libs")
+)
+
+iframe_title <- htmltools::htmlEscape(
+  paste("Interactive differential-expression plots for", this_contrast),
+  attribute = TRUE
+)
+iframe_src <- htmltools::htmlEscape(widget_relpath, attribute = TRUE)
+cat(sprintf(
+  '<iframe src="%s" loading="lazy" width="100%%" height="450" title="%s" style="border:none;" sandbox="allow-scripts allow-same-origin"></iframe>',
+  iframe_src,
+  iframe_title
+))
+```

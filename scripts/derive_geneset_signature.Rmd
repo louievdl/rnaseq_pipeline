@@ -1,0 +1,277 @@
+---
+title: "Derive covariate signatures from MSigDB gene sets"
+code_author: "Louie van de Lagemaat"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    self_contained: true
+    toc: true
+    toc_depth: 2
+params:
+  msig_species: "mouse"
+  msig_cats: "HALLMARK_E2F_TARGETS,HALLMARK_G2M_CHECKPOINT"
+  counts_xlsx: "counts.xlsx"
+  main_var: "trt_time"
+  xlsx_csheet: "raw_counts"
+  xlsx_ssheet: "sample_metadata"
+  xlsx_gsheet: "gene_metadata"
+  out_table: "out.csv"
+---
+
+This standalone analysis reads an RNA-seq pipeline workbook, filters and normalises its raw counts, obtains specified gene sets from MSigDB through `msigdbr`, and calculates sample-level GSVA scores for use as covariates.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+required_parameter_names <- c(
+  "msig_species", "msig_cats", "counts_xlsx", "main_var",
+  "xlsx_csheet", "xlsx_ssheet", "xlsx_gsheet", "out_table"
+)
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) {
+  stop("Missing required parameters: ", paste(missing_parameter_names, collapse = ", "), call. = FALSE)
+}
+
+# Stable copies support interactive reuse if RStudio recreates `params` from YAML.
+params_msig_species <- as.character(params$msig_species)
+params_msig_cats <- as.character(params$msig_cats)
+params_counts_xlsx <- as.character(params$counts_xlsx)
+params_main_var <- as.character(params$main_var)
+params_xlsx_csheet <- as.character(params$xlsx_csheet)
+params_xlsx_ssheet <- as.character(params$xlsx_ssheet)
+params_xlsx_gsheet <- as.character(params$xlsx_gsheet)
+params_out_table <- as.character(params$out_table)
+
+msig_cats <- trimws(strsplit(params_msig_cats, ",", fixed = TRUE)[[1]])
+msig_cats <- unique(msig_cats[nzchar(msig_cats)])
+if (!length(msig_cats)) stop("msig_cats must contain at least one gene-set name.", call. = FALSE)
+
+analysis_parameters <- list(
+  msig_species = params_msig_species,
+  msig_cats = msig_cats,
+  counts_xlsx = params_counts_xlsx,
+  main_var = params_main_var,
+  xlsx_csheet = params_xlsx_csheet,
+  xlsx_ssheet = params_xlsx_ssheet,
+  xlsx_gsheet = params_xlsx_gsheet,
+  out_table = params_out_table,
+  gene_filter_cpm = 1,
+  gene_filter_min_samples = 3L,
+  sample_count_cutoff = 5000000
+)
+gene_counts_filter_cpm <- analysis_parameters$gene_filter_cpm
+gene_counts_filter_samples <- analysis_parameters$gene_filter_min_samples
+params_sample_counts_cutoff <- analysis_parameters$sample_count_cutoff
+
+required_packages <- c("edgeR", "openxlsx", "msigdbr", "GSVA", "ggplot2", "tidyr")
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) {
+  stop(
+    "Required packages are unavailable: ", paste(missing_packages, collapse = ", "),
+    ". Install them before rendering; this document does not modify the R library.",
+    call. = FALSE
+  )
+}
+if (!file.exists(params_counts_xlsx)) stop("Counts workbook does not exist: ", params_counts_xlsx, call. = FALSE)
+if (!grepl("\\.csv$", params_out_table, ignore.case = TRUE)) stop("out_table must have a .csv extension.", call. = FALSE)
+dir.create(dirname(params_out_table), recursive = TRUE, showWarnings = FALSE)
+```
+
+## Import and validate the RNA-seq workbook
+
+```{r import-data, include=FALSE}
+required_sheets <- c(params_xlsx_csheet, params_xlsx_ssheet, params_xlsx_gsheet)
+available_sheets <- openxlsx::getSheetNames(params_counts_xlsx)
+missing_sheets <- setdiff(required_sheets, available_sheets)
+if (length(missing_sheets)) stop("Workbook sheets not found: ", paste(missing_sheets, collapse = ", "), call. = FALSE)
+
+counts_input <- openxlsx::read.xlsx(params_counts_xlsx, sheet = params_xlsx_csheet, colNames = TRUE, check.names = FALSE)
+metadata <- openxlsx::read.xlsx(params_counts_xlsx, sheet = params_xlsx_ssheet, colNames = TRUE, check.names = FALSE)
+gene_metadata <- openxlsx::read.xlsx(params_counts_xlsx, sheet = params_xlsx_gsheet, colNames = TRUE, check.names = FALSE)
+if (!nrow(counts_input) || !nrow(metadata) || !nrow(gene_metadata)) stop("One or more workbook sheets contain no data rows.", call. = FALSE)
+if (ncol(counts_input) < 2L || ncol(metadata) < 2L || ncol(gene_metadata) < 1L) stop("One or more workbook sheets have too few columns.", call. = FALSE)
+
+gene_ids_from_counts <- as.character(counts_input[[1]])
+if (anyNA(gene_ids_from_counts) || any(!nzchar(gene_ids_from_counts)) || anyDuplicated(gene_ids_from_counts)) {
+  stop("The first raw-count column must contain unique, non-empty gene identifiers.", call. = FALSE)
+}
+counts_df <- counts_input[-1]
+
+sample_ids <- as.character(metadata[[1]])
+if (anyNA(sample_ids) || any(!nzchar(sample_ids)) || anyDuplicated(sample_ids)) {
+  stop("The first sample-metadata column must contain unique, non-empty sample IDs.", call. = FALSE)
+}
+rownames(metadata) <- sample_ids
+
+names(gene_metadata)[1] <- "Geneid"
+gene_ids <- as.character(gene_metadata$Geneid)
+if (nrow(counts_df) != nrow(gene_metadata)) stop("Raw counts and gene metadata have different row counts.", call. = FALSE)
+if (!identical(gene_ids_from_counts, gene_ids)) {
+  stop("Gene identifiers in the count and gene-metadata sheets are not identical and in the same order.", call. = FALSE)
+}
+if (anyNA(gene_ids) || any(!nzchar(gene_ids))) stop("Gene metadata contain missing or empty gene identifiers.", call. = FALSE)
+if (anyDuplicated(gene_ids)) stop("Gene identifiers must be unique for GSVA.", call. = FALSE)
+rownames(counts_df) <- gene_ids
+rownames(gene_metadata) <- gene_ids
+
+common_samples <- intersect(names(counts_df), rownames(metadata))
+if (!length(common_samples)) stop("Counts and metadata have no sample IDs in common.", call. = FALSE)
+missing_metadata <- setdiff(names(counts_df), rownames(metadata))
+missing_counts <- setdiff(rownames(metadata), names(counts_df))
+counts_df <- counts_df[, common_samples, drop = FALSE]
+metadata <- metadata[common_samples, , drop = FALSE]
+
+if (nzchar(params_main_var)) {
+  if (!params_main_var %in% names(metadata)) stop("main_var is absent from metadata: ", params_main_var, call. = FALSE)
+  if (anyNA(metadata[[params_main_var]])) stop("main_var contains missing values.", call. = FALSE)
+}
+
+counts_matrix <- as.matrix(counts_df)
+storage.mode(counts_matrix) <- "numeric"
+if (any(!is.finite(counts_matrix)) || any(counts_matrix < 0)) stop("Counts must be finite and non-negative.", call. = FALSE)
+```
+
+The workbook contained `r nrow(counts_matrix)` genes and `r ncol(counts_matrix)` matched samples. `r length(missing_metadata)` count columns lacked metadata, and `r length(missing_counts)` metadata rows lacked counts; unmatched entries were excluded.
+
+## Filter and normalise counts
+
+```{r filter-normalise, include=FALSE}
+data_dgel <- edgeR::DGEList(counts = counts_matrix, samples = metadata, genes = gene_metadata)
+initial_genes <- nrow(data_dgel)
+initial_samples <- ncol(data_dgel)
+
+keep_genes <- rowSums(edgeR::cpm(data_dgel) > gene_counts_filter_cpm) >= gene_counts_filter_samples
+data_dgel <- data_dgel[keep_genes, , keep.lib.sizes = FALSE]
+if (!nrow(data_dgel)) stop("All genes failed the CPM filter.", call. = FALSE)
+
+sample_totals <- colSums(data_dgel$counts)
+keep_samples <- sample_totals > params_sample_counts_cutoff
+removed_samples <- names(keep_samples)[!keep_samples]
+data_dgel <- data_dgel[, keep_samples, keep.lib.sizes = FALSE]
+if (ncol(data_dgel) < 2L) stop("Fewer than two samples remain after sample-count filtering.", call. = FALSE)
+data_dgel <- edgeR::calcNormFactors(data_dgel)
+```
+
+`r initial_genes - nrow(data_dgel)` genes failed the requirement of more than `r gene_counts_filter_cpm` CPM in at least `r gene_counts_filter_samples` samples. `r initial_samples - ncol(data_dgel)` samples had no more than `r format(params_sample_counts_cutoff, scientific = FALSE)` retained counts.
+
+`r if (length(removed_samples)) paste0("Removed samples: ", paste(removed_samples, collapse = ", "), ".") else "No samples were removed by the total-count filter."`
+
+## Retrieve gene sets and calculate scores
+
+```{r derive-signatures, include=FALSE}
+expr_log_cpm <- edgeR::cpm(data_dgel, normalized.lib.sizes = TRUE, log = TRUE, prior.count = 1)
+
+msig <- msigdbr::msigdbr(species = params_msig_species)
+if (!all(c("gs_name", "gene_symbol") %in% names(msig))) {
+  stop("The installed msigdbr version did not return gs_name and gene_symbol columns.", call. = FALSE)
+}
+available_gene_sets <- unique(msig$gs_name)
+missing_gene_sets <- setdiff(msig_cats, available_gene_sets)
+if (length(missing_gene_sets)) {
+  stop(
+    "Requested MSigDB gene sets were not found for species '", params_msig_species,
+    "': ", paste(missing_gene_sets, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+gene_sets <- split(msig$gene_symbol, msig$gs_name)
+gene_sets_oi <- lapply(gene_sets[msig_cats], unique)
+overlap_counts <- vapply(gene_sets_oi, function(x) sum(x %in% rownames(expr_log_cpm)), integer(1))
+if (any(overlap_counts == 0L)) {
+  stop(
+    "Requested gene sets with no genes in the filtered expression matrix: ",
+    paste(names(overlap_counts)[overlap_counts == 0L], collapse = ", "),
+    call. = FALSE
+  )
+}
+
+# Current GSVA releases use a parameter object. Retain the established GSVA
+# method while avoiding the obsolete direct gsva(expr, gene_sets) interface.
+gsva_parameters <- GSVA::gsvaParam(
+  exprData = expr_log_cpm,
+  geneSets = gene_sets_oi,
+  minSize = 1,
+  maxSize = Inf
+)
+gsva_es <- GSVA::gsva(gsva_parameters, verbose = FALSE)
+if (!is.matrix(gsva_es) || !nrow(gsva_es)) stop("GSVA returned no signature scores.", call. = FALSE)
+
+plot_table <- data.frame(
+  sample_id = colnames(gsva_es),
+  x = seq_len(ncol(gsva_es)),
+  t(gsva_es),
+  row.names = NULL,
+  check.names = FALSE
+)
+utils::write.csv(plot_table, params_out_table, row.names = FALSE, quote = FALSE)
+
+gene_set_audit <- data.frame(
+  gene_set = names(gene_sets_oi),
+  msigdb_size = vapply(gene_sets_oi, length, integer(1)),
+  filtered_expression_overlap = overlap_counts,
+  stringsAsFactors = FALSE
+)
+audit_table <- sub("\\.csv$", "_gene_sets.csv", params_out_table, ignore.case = TRUE)
+utils::write.csv(gene_set_audit, audit_table, row.names = FALSE, quote = FALSE)
+```
+
+Calculated scores for `r nrow(gsva_es)` gene set(s) across `r ncol(gsva_es)` samples.
+
+```{r gene-set-overlap, echo=FALSE}
+knitr::kable(gene_set_audit, caption = "Requested gene sets and overlap with filtered expression data")
+```
+
+## Signature plots
+
+```{r plot-scores, echo=FALSE, fig.width=10, fig.height=5}
+plot_table_long <- tidyr::pivot_longer(
+  plot_table,
+  cols = -c("sample_id", "x"),
+  names_to = "gene_set",
+  values_to = "score"
+)
+score_plot <- ggplot2::ggplot(
+  plot_table_long,
+  ggplot2::aes(x = .data$x, y = .data$score, colour = .data$gene_set, group = .data$gene_set)
+) +
+  ggplot2::geom_line(linewidth = 0.4) +
+  ggplot2::geom_point(size = 1.5) +
+  ggplot2::scale_x_continuous(
+    breaks = plot_table$x,
+    labels = plot_table$sample_id
+  ) +
+  ggplot2::labs(x = "Sample", y = "GSVA score", colour = "Gene set") +
+  ggplot2::theme_classic(base_size = 8) +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
+print(score_plot)
+
+plot_pdf <- sub("\\.csv$", ".pdf", params_out_table, ignore.case = TRUE)
+ggplot2::ggsave(
+  filename = plot_pdf,
+  plot = score_plot,
+  width = max(8, 0.35 * nrow(plot_table)),
+  height = 5,
+  units = "in",
+  limitsize = FALSE
+)
+
+analysis_rda <- sub("\\.csv$", ".rda", params_out_table, ignore.case = TRUE)
+save(list = setdiff(ls(), "params"), file = analysis_rda)
+```
+
+## Outputs
+
+- Sample-level covariate scores: `r params_out_table`
+- Gene-set membership and overlap audit: `r audit_table`
+- Score plot: `r plot_pdf`
+- Reusable R analysis state: `r analysis_rda`
+
+The CSV retains the original layout of `sample_id`, plotting index `x`, and one score column per requested MSigDB gene set.
+
+## Session information
+
+```{r session-info}
+print(sessionInfo())
+if (length(warnings())) print(warnings())
+```

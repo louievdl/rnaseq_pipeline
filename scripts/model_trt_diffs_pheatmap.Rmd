@@ -1,0 +1,169 @@
+```{r create-pheatmaps, fig.show='hide', echo=FALSE, message=FALSE, warning=FALSE}
+required_objects <- c(
+  "rpkm_z", "top100", "meta_cols", "main_varname", "batch_col",
+  "varname", "out_heatmap_pdf"
+)
+sink(stderr()); print("dput ls"); print(dput(ls())); print("dput required_objects"); print(dput(required_objects)); sink()
+missing_objects <- setdiff(required_objects, ls())
+sink(stderr()); print("missing_objects"); print(missing_objects); sink()
+
+if (length(missing_objects)) {
+  stop(
+    "model_trt_diffs_pheatmap.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+required_packages <- c("RColorBrewer", "pheatmap", "ggplotify")
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) {
+  stop(
+    "Required heatmap packages are unavailable: ",
+    paste(missing_packages, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (!is.matrix(rpkm_z) || !is.numeric(rpkm_z)) {
+  stop("rpkm_z must be a numeric matrix with genes in rows and samples in columns.", call. = FALSE)
+}
+if (!all(c("symbol", "pval") %in% names(top100))) {
+  stop("top100 must contain symbol and pval columns.", call. = FALSE)
+}
+if (!is.data.frame(meta_cols)) meta_cols <- as.data.frame(meta_cols, check.names = FALSE)
+if (is.null(rownames(meta_cols))) {
+  stop("meta_cols must have sample identifiers as row names.", call. = FALSE)
+}
+if (!main_varname %in% names(meta_cols)) {
+  stop("The main variable is absent from meta_cols: ", main_varname, call. = FALSE)
+}
+
+common_samples <- intersect(colnames(rpkm_z), rownames(meta_cols))
+if (!length(common_samples)) {
+  stop("rpkm_z and meta_cols have no sample identifiers in common.", call. = FALSE)
+}
+if (!identical(colnames(rpkm_z), rownames(meta_cols))) {
+  missing_metadata <- setdiff(colnames(rpkm_z), rownames(meta_cols))
+  missing_expression <- setdiff(rownames(meta_cols), colnames(rpkm_z))
+  if (length(missing_metadata)) {
+    warning("Dropping heatmap samples without metadata: ", paste(missing_metadata, collapse = ", "))
+  }
+  if (length(missing_expression)) {
+    warning("Ignoring metadata rows without heatmap expression: ", paste(missing_expression, collapse = ", "))
+  }
+  rpkm_z <- rpkm_z[, common_samples, drop = FALSE]
+  meta_cols <- meta_cols[common_samples, , drop = FALSE]
+}
+
+heatmap_genes <- intersect(as.character(top100$symbol), rownames(rpkm_z))
+if (!length(heatmap_genes)) {
+  stop("None of the top100 symbols are present in rownames(rpkm_z).", call. = FALSE)
+}
+# Preserve top100 significance order before pheatmap performs row clustering.
+heatmap_genes <- unique(as.character(top100$symbol))[unique(as.character(top100$symbol)) %in% heatmap_genes]
+rpkm_z_heat <- rpkm_z[heatmap_genes, , drop = FALSE]
+
+annotation_variables <- intersect(unique(c(main_varname, batch_col)), names(meta_cols))
+meta_cols_heat <- meta_cols[, annotation_variables, drop = FALSE]
+
+make_annotation_colours <- function(values, palette_name) {
+  values <- factor(values)
+  levels_present <- levels(droplevels(values))
+  n_levels <- length(levels_present)
+  if (n_levels < 1L) return(NULL)
+  palette_info <- RColorBrewer::brewer.pal.info
+  max_colours <- palette_info[palette_name, "maxcolors"]
+  seed_n <- max(3L, min(max_colours, n_levels))
+  palette <- grDevices::colorRampPalette(
+    RColorBrewer::brewer.pal(seed_n, palette_name)
+  )(n_levels)
+  stats::setNames(palette, levels_present)
+}
+
+palette_names <- c(
+  main_varname = "PRGn",
+  stats::setNames(c("BrBG", "PiYG", "RdBu", "PuOr"), head(batch_col, 4L))
+)
+annotation_colours <- lapply(annotation_variables, function(variable) {
+  palette_name <- unname(palette_names[variable])
+  if (is.na(palette_name) || !nzchar(palette_name)) palette_name <- "Set2"
+  make_annotation_colours(meta_cols_heat[[variable]], palette_name)
+})
+names(annotation_colours) <- annotation_variables
+annotation_colours <- annotation_colours[!vapply(annotation_colours, is.null, logical(1))]
+
+make_heatmap_plot <- function(expression_matrix, sample_metadata, cluster_columns) {
+  heatmap_grob <- pheatmap::pheatmap(
+    mat = expression_matrix,
+    kmeans_k = NA,
+    cluster_rows = nrow(expression_matrix) > 1L,
+    cluster_cols = cluster_columns && ncol(expression_matrix) > 1L,
+    legend = TRUE,
+    annotation_col = sample_metadata,
+    annotation_legend = TRUE,
+    annotation_colors = annotation_colours,
+    main = "Corrected log2 RPKM z-score",
+    silent = TRUE
+  )
+  ggplotify::as.ggplot(heatmap_grob)
+}
+
+p0 <- make_heatmap_plot(rpkm_z_heat, meta_cols_heat, cluster_columns = TRUE)
+
+sort_variables <- intersect(varname, names(meta_cols_heat))
+sort_order <- seq_len(ncol(rpkm_z_heat))
+for (variable in rev(sort_variables)) {
+  sort_order <- sort_order[
+    order(meta_cols_heat[sort_order, variable], na.last = TRUE)
+  ]
+}
+p1 <- make_heatmap_plot(
+  rpkm_z_heat[, sort_order, drop = FALSE],
+  meta_cols_heat[sort_order, , drop = FALSE],
+  cluster_columns = FALSE
+)
+
+dir.create(dirname(out_heatmap_pdf), recursive = TRUE, showWarnings = FALSE)
+grDevices::pdf(out_heatmap_pdf, height = 18, width = 9, onefile = TRUE)
+tryCatch(
+  {
+    print(p0)
+    print(p1)
+  },
+  finally = grDevices::dev.off()
+)
+```
+
+#### Hierarchically Clustered
+
+```{r display-pheatmap-hier-clust, fig.width=9, fig.height=12, echo=FALSE, message=FALSE, warning=FALSE}
+print(p0)
+```
+
+#### Clustered by Metadata
+
+```{r display-pheatmap-metadata-clust, fig.width=9, fig.height=12, echo=FALSE, message=FALSE, warning=FALSE}
+print(p1)
+```
+
+```{r include-heatmap-download, echo=FALSE, message=FALSE, warning=FALSE, results='asis'}
+if (!file.exists(out_heatmap_pdf)) {
+  stop("Heatmap PDF was not created: ", out_heatmap_pdf, call. = FALSE)
+}
+heatmap_href <- htmltools::htmlEscape(basename(out_heatmap_pdf), attribute = TRUE)
+heatmap_label <- htmltools::htmlEscape(basename(out_heatmap_pdf))
+cat(sprintf(
+  paste0(
+    '<div style="text-align:center;margin:20px;padding:15px;border:1px solid #ddd;border-radius:8px">',
+    '<a href="%s" download style="text-decoration:none">',
+    '<button style="background:#0066cc;color:white;padding:10px 20px;font-size:16px;border:0;border-radius:4px;cursor:pointer">',
+    'Download %s</button></a>',
+    '<p style="font-size:12px;color:#666;margin-top:10px">',
+    'Contains the hierarchically clustered and metadata-ordered heatmaps of the top differentially expressed genes.',
+    '</p></div>'
+  ),
+  heatmap_href,
+  heatmap_label
+))
+```
